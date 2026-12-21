@@ -14,11 +14,15 @@ There are two deliberately separate paths:
   official checkpoint. Existing per-block validation scripts use its small
   ``.pt`` file.
 * Q5 loads all 64 text layers, embeddings, final norm, and LM head from the
-  pinned Eco-Tech W8A8 checkpoint. It excludes the vision tower and MTP layer,
+  pinned Eco-Tech W8A8 checkpoint. By default it excludes the vision tower and MTP layer,
   validates all 1,555 checkpoint tensors against :mod:`contract`, discards the
   symmetric all-zero offsets, flattens scales to the kernel convention, and
   exports one tensor at a time so host memory need not hold a second 29 GiB
   copy while weights move to device.
+
+Local validation accepts an optional W8A8 draft layer (``--mtp``) and a variant
+with scaled INT8 GDN A/B and output projections (``--quantized-gdn``). The loader
+dequantizes those projections to BF16 before handing them to the kernel.
 
 The whole checkpoint is a large, explicit download:
 
@@ -368,6 +372,41 @@ def stacked_ab_weight(weights: dict[str, torch.Tensor]) -> torch.Tensor:
     return torch.cat([weights["in_proj_a.weight"], weights["in_proj_b.weight"]]).to(torch.bfloat16)
 
 
+def decode_layer_tensors(weights: Mapping[str, torch.Tensor], prefix: str) -> dict[str, torch.Tensor]:
+    layer_prefix = prefix + "."
+    layer = {k.removeprefix(layer_prefix): v for k, v in weights.items() if k.startswith(layer_prefix)}
+    result = {
+        "norm_in_w": layer["input_layernorm.weight"],
+        "norm_post_w": layer["post_attention_layernorm.weight"],
+    }
+
+    def pack_linear(name: str, *projections: str) -> None:
+        for suffix in ("", "_scale"):
+            parts = [layer[proj + ".weight" + suffix] for proj in projections]
+            result[name + suffix] = torch.cat(parts) if len(parts) > 1 else parts[0]
+
+    for name in ("gate", "up", "down"):
+        pack_linear("w_" + name, "mlp." + name + "_proj")
+    if "self_attn.q_proj.weight" in layer:
+        pack_linear("w_qkv", "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj")
+        pack_linear("w_out", "self_attn.o_proj")
+        for name in ("q", "k"):
+            result[name + "_norm_w"] = layer["self_attn." + name + "_norm.weight"]
+    else:
+        pack_linear("w_qkv", "linear_attn.in_proj_qkv")
+        pack_linear("w_z", "linear_attn.in_proj_z")
+        mixer = {k.removeprefix("linear_attn."): v for k, v in layer.items() if k.startswith("linear_attn.")}
+        result.update(
+            w_ab=stacked_ab_weight(mixer),
+            conv_w=mixer["conv1d.weight"].squeeze(1).T.float().contiguous(),
+            a_log=mixer["A_log"],
+            dt_bias=mixer["dt_bias"],
+            norm_w=mixer["norm.weight"],
+            w_out=mixer["out_proj.weight"],
+        )
+    return result
+
+
 def modelslim_quantize_rows(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Reproduce ModelSlim's symmetric per-channel INT8 min/max layout.
 
@@ -416,7 +455,9 @@ def _load_checkpoint_index(checkpoint_dir: str | Path) -> dict[str, str]:
 def _text_shards(weight_map: dict[str, str], contract: Qwen38TextContract) -> dict[str, list[WeightSpec]]:
     expected = {spec.name for spec in contract.weight_specs}
     actual_text = {
-        name for name in weight_map if name == "lm_head.weight" or name.startswith("model.language_model.")
+        name for name in weight_map
+        if name == "lm_head.weight" or name.startswith("model.language_model.")
+        or (contract.include_mtp and name.startswith("mtp."))
     }
     missing = sorted(expected - actual_text)
     unexpected = sorted(actual_text - expected)
@@ -579,7 +620,10 @@ def _verify_text_shard_headers(
         return end - start
 
     checkpoint_bytes = sum(span(spec) for spec in contract.weight_specs)
-    resident_bytes = sum(span(spec) for spec in contract.prepared_weight_specs)
+    resident_bytes = sum(
+        span(spec) * (2 if spec.role == "gdn_codes" else 1)
+        for spec in contract.weight_specs if not spec.is_zero_offset and spec.role != "gdn_scale"
+    )
     for label, actual_bytes, claimed in (
         ("checkpoint_weight_bytes", checkpoint_bytes, contract.memory.checkpoint_weight_bytes),
         ("resident_weight_bytes", resident_bytes, contract.memory.resident_weight_bytes),
@@ -637,9 +681,31 @@ def prepare_contract_tensor(
         if verify_zero_offsets and bool(torch.count_nonzero(tensor)):
             raise ValueError(f"{spec.name}: symmetric W8A8 checkpoint offset is not zero")
         return None
-    if spec.role == "weight_scale":
+    if spec.role in ("weight_scale", "gdn_scale"):
         tensor = tensor.reshape(-1)
     return tensor.contiguous()
+
+
+def _export_tensor(
+    spec: WeightSpec, raw: torch.Tensor, verify_zero_offsets: bool,
+    pending: dict[str, torch.Tensor], prepared: dict[str, Any], export: TensorExporter = lambda value: value,
+) -> None:
+    value = prepare_contract_tensor(spec, raw, verify_zero_offsets=verify_zero_offsets)
+    if value is None:
+        return
+    name = spec.name
+    if spec.role in ("gdn_codes", "gdn_scale"):
+        pending[name] = value
+        name = name.removesuffix("_scale")
+        scale_name = name + "_scale"
+        if name not in pending or scale_name not in pending:
+            return
+        codes = pending.pop(name)
+        scales = pending.pop(scale_name)
+        if not torch.isfinite(scales).all() or (scales <= 0).any():
+            raise ValueError(f"{name} requires finite positive row scales")
+        value = (codes.float() * scales[:, None]).to(torch.bfloat16)
+    prepared[name] = export(value)
 
 
 def prepare_memory_tensors(
@@ -661,13 +727,14 @@ def prepare_memory_tensors(
     """
     specs = {spec.name: spec for spec in contract.weight_specs}
     prepared: dict[str, torch.Tensor] = {}
+    pending = {}
     for name, value in tensors.items():
         spec = specs.get(name)
         if spec is None:
             raise KeyError(f"{name} is not a tensor of this text contract")
-        tensor = prepare_contract_tensor(spec, value, verify_zero_offsets=verify_zero_offsets)
-        if tensor is not None:
-            prepared[name] = tensor
+        _export_tensor(spec, value, verify_zero_offsets, pending, prepared)
+    if pending:
+        raise ValueError(f"incomplete GDN weight/scale pair for {next(iter(pending))}")
     return prepared
 
 
@@ -694,6 +761,7 @@ def prepare_qwen38_weights(
 
     checkpoint_dir = Path(checkpoint_dir)
     prepared: dict[str, Any] = {}
+    pending = {}
     with _shared_fetch_lock(checkpoint_dir):
         _check_checkpoint_revision(checkpoint_dir, revision)
         shards = _text_shards(_load_checkpoint_index(checkpoint_dir), contract)
@@ -707,10 +775,8 @@ def prepare_qwen38_weights(
                 if missing:
                     raise ValueError(f"{shard}: index names absent from safetensors header: {missing[:3]}")
                 for spec in specs:
-                    tensor = prepare_contract_tensor(spec, handle.get_tensor(spec.name),
-                                                     verify_zero_offsets=verify_zero_offsets)
-                    if tensor is not None:
-                        prepared[spec.name] = tensor_exporter(tensor)
+                    raw = handle.get_tensor(spec.name)
+                    _export_tensor(spec, raw, verify_zero_offsets, pending, prepared, tensor_exporter)
 
     expected_prepared = [spec.name for spec in contract.prepared_weight_specs]
     prepared = {name: prepared[name] for name in expected_prepared}
@@ -986,12 +1052,13 @@ def _fetch_checkpoint(checkpoint_dir: Path, repo: str, revision: str, log: Calla
     _write_revision_stamp(checkpoint_dir, revision)
 
 
-def _print_checkpoint_summary(checkpoint_dir: Path) -> None:
-    summary = checkpoint_summary(checkpoint_dir)
-    memory = QWEN3_8_27B_TEXT_CONTRACT.memory
+def _print_checkpoint_summary(checkpoint_dir: Path, contract: Qwen38TextContract = QWEN3_8_27B_TEXT_CONTRACT,
+                              revision: str = ECO_REVISION) -> None:
+    summary = checkpoint_summary(checkpoint_dir, contract, revision=revision)
+    memory = contract.memory
     print(
         f"[weights] {summary['text_tensors']} raw text tensors in {summary['shards']} shards; "
-        f"{summary['prepared_tensors']} tensors after zero offsets are dropped"
+        f"{summary['prepared_tensors']} resident tensors"
     )
     print(
         f"[weights] checkpoint text payload {summary['checkpoint_weight_bytes'] / 2**30:.2f} GiB; "
@@ -1230,6 +1297,40 @@ def _check_loader() -> None:
             raise AssertionError("non-zero symmetric weight_offset was accepted")
 
 
+def _check_mtp_loader() -> None:
+    config = _fixture_config()
+    contract = make_text_contract(config, include_mtp=True, quantized_gdn=True)
+    with tempfile.TemporaryDirectory(prefix="qwen38_mtp_") as directory:
+        source, _ = write_fixture_checkpoint(directory, contract)
+        summary = checkpoint_summary(directory, contract)
+        values = load_text_weights(directory, contract=contract)
+        assert sum(key.startswith("mtp.") for key in source) == 31
+        assert sum(key.startswith("mtp.") for key in values) == 23
+        assert values["mtp.fc.weight"].shape == (config.hidden_size, 2 * config.hidden_size)
+        assert torch.equal(values["mtp.fc.weight_scale"], source["mtp.fc.weight_scale"].flatten())
+        assert summary["resident_weight_bytes"] == sum(v.nbytes for v in values.values())
+        prefix = "model.language_model.layers.0.linear_attn."
+        for projection in ("in_proj_a", "in_proj_b", "out_proj"):
+            key = prefix + projection + ".weight"
+            expected = (source[key].float() * source[key + "_scale"]).bfloat16()
+            assert torch.equal(values[key], expected) and values[key].dtype == torch.bfloat16
+            assert key + "_scale" not in values
+            pair = {key + "_scale": source[key + "_scale"], key: source[key]}
+            assert torch.equal(prepare_memory_tensors(pair, contract=contract)[key], expected)
+        output = prefix + "out_proj.weight"
+        scale = output + "_scale"
+        for bad in (
+            {output: source[output]},
+            {"mtp.fc.weight_offset": torch.ones(config.hidden_size, 1)},
+            {scale: torch.zeros_like(source[scale]), output: source[output]},
+        ):
+            try:
+                prepare_memory_tensors(bad, contract=contract)
+            except ValueError:
+                continue
+            raise AssertionError(f"invalid projection accepted: {list(bad)}")
+
+
 def _check_loader_excludes_a_concurrent_fetch() -> None:
     """A fetch must not replace shards under a load that already passed the stamp check.
 
@@ -1332,6 +1433,7 @@ def run_loader_checks() -> None:
         print("[weights] SKIP: the loader and fetch checks need safetensors")
     else:
         _check_loader()
+        _check_mtp_loader()
         _check_loader_excludes_a_concurrent_fetch()
         _check_fetch_publishes_only_verified_index()
     _report("weights loader: contract, quantisation, dequantisation, fetch, loader")
@@ -1353,6 +1455,8 @@ def main() -> int:
                                  help="run this loader's own offline checks; touches no network")
     parser.add_argument("--checkpoint-dir", type=str, default=None,
                         help="Eco-Tech checkpoint directory (default under build_output/qwen3_8_27b)")
+    parser.add_argument("--mtp", action="store_true", help="require the W8A8 self-draft layer on local validation")
+    parser.add_argument("--quantized-gdn", action="store_true", help="expect INT8 GDN A/B and output projections")
     parser.add_argument("--checkpoint-revision", type=str, default=ECO_REVISION)
 
     # Legacy one-layer options retained for Q0-Q4 validation.
@@ -1368,6 +1472,8 @@ def main() -> int:
 
     # Only on request: a fetch, an index verification and a checkpoint validation each
     # have their own job, and none of them is waiting on this loader's self-check.
+    if (args.mtp or args.quantized_gdn) and not args.validate_checkpoint:
+        parser.error("--mtp and --quantized-gdn require --validate-checkpoint")
     if args.self_test:
         run_loader_checks()
         return 0
@@ -1377,7 +1483,8 @@ def main() -> int:
         _print_checkpoint_summary(checkpoint_dir)
         return 0
     if args.validate_checkpoint:
-        _print_checkpoint_summary(checkpoint_dir)
+        contract = make_text_contract(include_mtp=args.mtp, quantized_gdn=args.quantized_gdn)
+        _print_checkpoint_summary(checkpoint_dir, contract, args.checkpoint_revision)
         return 0
     if args.verify_index:
         verify_published_contract(revision=args.checkpoint_revision)

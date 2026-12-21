@@ -125,8 +125,11 @@ EARLY_RESOLVE = True
 
 
 def build_fanned_kernel(m: int, col_groups: int = COL_GROUPS, tok_tile: int = TOK_TILE,
-                        inline: bool = False):
+                        inline: bool = False, channels: int = C):
     """The decode form: the per-token reduction split across the column axis.
+
+    The draft FC reduces the concatenated embedding and hidden state together,
+    sharing one scale over twice the usual hidden width.
 
     Same shape of fix as `act_quant.build_fanned_kernel`, and the same reason. The body above
     gives one block a run of token rows and walks the column axis inside it; at a decode batch
@@ -143,24 +146,24 @@ def build_fanned_kernel(m: int, col_groups: int = COL_GROUPS, tok_tile: int = TO
     clamp commutes with it; `x_scale` keeps the same multiply by `1 / SCALE_MAX` and the
     apply keeps the same `recip` and the same INT32-then-truncate cast.
 
-    `col_groups` must divide `C / STORE_GROUP` so that no INT8 store is a partial
+    `col_groups` must divide `channels / STORE_GROUP` so that no INT8 store is a partial
     128-element group, which was observed to be miscompiled and no longer reproduces
     (see `act_quant.build_fanned_kernel`). The apply
     pass also holds its column range as FP32 twice, INT32 once and INT8 once, so the range is
     capacity-bound from the other side: 2 groups needs 327808 B of the 188416 B vector
     buffer, which leaves 4, 5, 8, 10, 20 and 40.
     """
-    if m % tok_tile:
+    if m < 1 or tok_tile < 1 or m % tok_tile:
         raise ValueError(f"m={m} must be a multiple of tok_tile={tok_tile}")
-    if C % col_groups:
-        raise ValueError(f"col_groups={col_groups} must divide C={C}")
-    width = C // col_groups
+    if channels < 1 or col_groups < 1 or channels % col_groups:
+        raise ValueError(f"col_groups={col_groups} must divide channels={channels}")
+    width = channels // col_groups
     if width % STORE_GROUP:
         raise ValueError(
             f"col_groups={col_groups} leaves a {width}-column range, which is not a multiple "
             f"of {STORE_GROUP}; a partial INT8 store group was observed to write wrong "
             f"values, and the guard is kept although that no longer reproduces. "
-            f"col_groups must divide {C // STORE_GROUP}")
+            f"col_groups must divide {channels // STORE_GROUP}")
     # 8 bytes per element, calibrated against the compiler's own reported usage rather than
     # counted off the source: the apply pass names four tiles (FP32 in, FP32 scaled, INT32,
     # INT8) but the scaled buffer is reused, so a naive 13 refuses configurations that build.
@@ -170,12 +173,12 @@ def build_fanned_kernel(m: int, col_groups: int = COL_GROUPS, tok_tile: int = TO
     if live > VEC_BUFFER_BYTES:
         raise ValueError(f"col_groups={col_groups} needs about {live} B of the "
                          f"{VEC_BUFFER_BYTES} B vector buffer in the apply pass; use at least "
-                         f"{C * tok_tile * 8 // VEC_BUFFER_BYTES + 1} groups")
+                         f"{channels * tok_tile * 8 // VEC_BUFFER_BYTES + 1} groups")
 
     @(pl.jit.inline if inline else pl.jit)
     def _gdn_quant_x_fanned(
-        x: pl.Tensor[[m, C], pl.BF16],
-        x_q: pl.Out[pl.Tensor[[m, C], pl.INT8]],
+        x: pl.Tensor[[m, channels], pl.BF16],
+        x_q: pl.Out[pl.Tensor[[m, channels], pl.INT8]],
         x_scale: pl.Out[pl.Tensor[[1, m], pl.FP32]],
     ):
         """One task per column group; `m` is the padded decode batch."""
@@ -183,13 +186,15 @@ def build_fanned_kernel(m: int, col_groups: int = COL_GROUPS, tok_tile: int = TO
         # of 16, so a row is a whole 64-byte line or more and two tasks never share one.
         part = pl.create_tensor([col_groups, m], dtype=pl.FP32)
 
-        for cg in pl.spmd(col_groups, name_hint="quant_x_amax",
-                          allow_early_resolve=EARLY_RESOLVE):
-            c0 = cg * width
-            for t0 in pl.range(0, m, tok_tile):
-                xf = pl.cast(x[t0 : t0 + tok_tile, c0 : c0 + width], target_type=pl.FP32)
-                group_amax = pl.maximum(pl.row_max(xf), pl.neg(pl.row_min(xf)))
-                part[cg : cg + 1, t0 : t0 + tok_tile] = pl.reshape(group_amax, [1, tok_tile])
+        blocks = pl.min(col_groups, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+        for blk in pl.spmd(blocks, name_hint="quant_x_amax", allow_early_resolve=EARLY_RESOLVE):
+            workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for cg in pl.range(blk, col_groups, workers):
+                c0 = cg * width
+                for t0 in pl.range(0, m, tok_tile):
+                    xf = pl.cast(x[t0 : t0 + tok_tile, c0 : c0 + width], target_type=pl.FP32)
+                    group_amax = pl.maximum(pl.row_max(xf), pl.neg(pl.row_min(xf)))
+                    part[cg : cg + 1, t0 : t0 + tok_tile] = pl.reshape(group_amax, [1, tok_tile])
 
         for _solo in pl.spmd(1, name_hint="quant_x_scale",
                              allow_early_resolve=EARLY_RESOLVE):
@@ -200,17 +205,17 @@ def build_fanned_kernel(m: int, col_groups: int = COL_GROUPS, tok_tile: int = TO
 
         # `amax_col` is a distinct name from the scale pass's `amax_row`: one body is one
         # scope, and the DSL refuses a name reassigned at a different tile shape.
-        for cg in pl.spmd(col_groups, name_hint="quant_x_apply",
-                          allow_early_resolve=EARLY_RESOLVE):
-            c0 = cg * width
-            for t0 in pl.range(0, m, tok_tile):
-                folded_col = pl.col_max(part[0:col_groups, t0 : t0 + tok_tile])
-                amax_col = pl.reshape(pl.maximum(folded_col, AMAX_EPS), [tok_tile, 1])
-                inv = pl.mul(pl.recip(amax_col, high_precision=True), SCALE_MAX)
-                xf = pl.cast(x[t0 : t0 + tok_tile, c0 : c0 + width], target_type=pl.FP32)
-                q32 = pl.cast(pl.row_expand_mul(xf, inv), target_type=pl.INT32, mode="rint")
-                x_q[t0 : t0 + tok_tile, c0 : c0 + width] = pl.cast(q32, target_type=pl.INT8,
-                                                                   mode="trunc")
+        for blk in pl.spmd(blocks, name_hint="quant_x_apply", allow_early_resolve=EARLY_RESOLVE):
+            workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for cg in pl.range(blk, col_groups, workers):
+                c0 = cg * width
+                for t0 in pl.range(0, m, tok_tile):
+                    folded_col = pl.col_max(part[0:col_groups, t0 : t0 + tok_tile])
+                    amax_col = pl.reshape(pl.maximum(folded_col, AMAX_EPS), [tok_tile, 1])
+                    inv = pl.mul(pl.recip(amax_col, high_precision=True), SCALE_MAX)
+                    xf = pl.cast(x[t0 : t0 + tok_tile, c0 : c0 + width], target_type=pl.FP32)
+                    q32 = pl.cast(pl.row_expand_mul(xf, inv), target_type=pl.INT32, mode="rint")
+                    x_q[t0 : t0 + tok_tile, c0 : c0 + width] = pl.cast(q32, target_type=pl.INT8, mode="trunc")
         return x_q, x_scale
 
     return _gdn_quant_x_fanned

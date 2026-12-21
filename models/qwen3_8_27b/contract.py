@@ -17,7 +17,7 @@ their kernel ABI from this table instead of rediscovering checkpoint names.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 try:
     from .config import (
@@ -48,7 +48,7 @@ _DTYPE_BYTES = {BF16: 2, FP32: 4, INT8: 1}
 
 @dataclass(frozen=True)
 class WeightSpec:
-    """One tensor in the pinned Eco-Tech checkpoint."""
+    """One checkpoint tensor, including any conversion at the kernel boundary."""
 
     name: str
     shape: tuple[int, ...]
@@ -104,6 +104,7 @@ class Qwen38TextContract:
     layer_types: tuple[str, ...]
     weight_specs: tuple[WeightSpec, ...]
     memory: MemoryBudget
+    include_mtp: bool = False
 
     def layer_type(self, layer: int) -> str:
         if not 0 <= layer < len(self.layer_types):
@@ -117,8 +118,15 @@ class Qwen38TextContract:
 
     @property
     def prepared_weight_specs(self) -> tuple[WeightSpec, ...]:
-        """Tensors kept after symmetric zero offsets are validated and dropped."""
-        return tuple(spec for spec in self.weight_specs if not spec.is_zero_offset)
+        """Resident tensors after offset validation and optional GDN dequantization."""
+        return _resident_specs(self.weight_specs)
+
+
+def _resident_specs(specs: tuple[WeightSpec, ...]) -> tuple[WeightSpec, ...]:
+    return tuple(
+        _plain(spec.name, spec.shape) if spec.role == "gdn_codes" else spec
+        for spec in specs if not spec.is_zero_offset and spec.role != "gdn_scale"
+    )
 
 
 def _plain(name: str, shape: tuple[int, ...], dtype: str = BF16) -> WeightSpec:
@@ -134,17 +142,28 @@ def _quantized_linear(prefix: str, out_features: int, in_features: int) -> tuple
     )
 
 
-def layer_weight_specs(layer: int, config: Qwen38Config = QWEN3_8_27B) -> tuple[WeightSpec, ...]:
+def layer_weight_specs(layer: int, config: Qwen38Config = QWEN3_8_27B, *,
+                       quantized_gdn: bool = False) -> tuple[WeightSpec, ...]:
     """Raw checkpoint tensors for one decoder layer in checkpoint-native layout."""
     if not 0 <= layer < config.num_hidden_layers:
         raise IndexError(f"layer index {layer} outside [0, {config.num_hidden_layers})")
     prefix = f"model.language_model.layers.{layer}"
+    return _decoder_specs(prefix, config.layer_types[layer], config, quantized_gdn)
+
+
+def _decoder_specs(prefix: str, mixer_type: str, config: Qwen38Config,
+                   quantized_gdn: bool) -> tuple[WeightSpec, ...]:
+    def gdn_projection(name: str, rows: int, cols: int) -> tuple[WeightSpec, ...]:
+        if not quantized_gdn:
+            return (_plain(name + ".weight", (rows, cols)),)
+        weight, scale, offset = _quantized_linear(name, rows, cols)
+        return replace(weight, role="gdn_codes"), replace(scale, role="gdn_scale"), offset
+
     specs = [
         _plain(prefix + ".input_layernorm.weight", (config.hidden_size,)),
         _plain(prefix + ".post_attention_layernorm.weight", (config.hidden_size,)),
     ]
 
-    mixer_type = config.layer_types[layer]
     if mixer_type == LINEAR_ATTENTION:
         mixer = prefix + ".linear_attn"
         specs.extend(
@@ -154,14 +173,13 @@ def layer_weight_specs(layer: int, config: Qwen38Config = QWEN3_8_27B) -> tuple[
                     mixer + ".conv1d.weight",
                     (config.qkv_width, 1, config.linear_conv_kernel_dim),
                 ),
-                _plain(mixer + ".in_proj_a.weight", (config.linear_num_value_heads, config.hidden_size)),
-                _plain(mixer + ".in_proj_b.weight", (config.linear_num_value_heads, config.hidden_size)),
+                *gdn_projection(mixer + ".in_proj_a", config.linear_num_value_heads, config.hidden_size),
+                *gdn_projection(mixer + ".in_proj_b", config.linear_num_value_heads, config.hidden_size),
                 _plain(mixer + ".A_log", (config.linear_num_value_heads,)),
                 _plain(mixer + ".dt_bias", (config.linear_num_value_heads,)),
                 *_quantized_linear(mixer + ".in_proj_z", config.value_width, config.hidden_size),
                 _plain(mixer + ".norm.weight", (config.linear_value_head_dim,)),
-                # Eco-Tech deliberately leaves this projection in BF16.
-                _plain(mixer + ".out_proj.weight", (config.hidden_size, config.value_width)),
+                *gdn_projection(mixer + ".out_proj", config.hidden_size, config.value_width),
             )
         )
     elif mixer_type == FULL_ATTENTION:
@@ -181,7 +199,7 @@ def layer_weight_specs(layer: int, config: Qwen38Config = QWEN3_8_27B) -> tuple[
             )
         )
     else:
-        raise ValueError(f"unsupported layer type at {layer}: {mixer_type!r}")
+        raise ValueError(f"unsupported layer type at {prefix}: {mixer_type!r}")
 
     mlp = prefix + ".mlp"
     specs.extend(
@@ -194,31 +212,45 @@ def layer_weight_specs(layer: int, config: Qwen38Config = QWEN3_8_27B) -> tuple[
     return tuple(specs)
 
 
-def text_weight_specs(config: Qwen38Config = QWEN3_8_27B) -> tuple[WeightSpec, ...]:
-    """Every text-prefill tensor, excluding the vision tower and MTP layer."""
+def mtp_weight_specs(config: Qwen38Config = QWEN3_8_27B) -> tuple[WeightSpec, ...]:
+    hidden = config.hidden_size
+    return (
+        _plain("mtp.pre_fc_norm_embedding.weight", (hidden,)),
+        _plain("mtp.pre_fc_norm_hidden.weight", (hidden,)),
+        *_quantized_linear("mtp.fc", hidden, 2 * hidden),
+        *_decoder_specs("mtp.layers.0", FULL_ATTENTION, config, quantized_gdn=False),
+        _plain("mtp.norm.weight", (hidden,)),
+    )
+
+
+def text_weight_specs(config: Qwen38Config = QWEN3_8_27B, *, quantized_gdn: bool = False,
+                      include_mtp: bool = False) -> tuple[WeightSpec, ...]:
+    """Raw text tensors, optionally including the self-draft module."""
     specs = [_plain("model.language_model.embed_tokens.weight", (config.vocab_size, config.hidden_size))]
     for layer in range(config.num_hidden_layers):
-        specs.extend(layer_weight_specs(layer, config))
+        specs.extend(layer_weight_specs(layer, config, quantized_gdn=quantized_gdn))
     specs.extend(
         (
             _plain("model.language_model.norm.weight", (config.hidden_size,)),
             _plain("lm_head.weight", (config.vocab_size, config.hidden_size)),
         )
     )
+    if include_mtp:
+        specs.extend(mtp_weight_specs(config))
     names = [spec.name for spec in specs]
     if len(names) != len(set(names)):
         raise AssertionError("the Qwen3.8 text weight contract contains duplicate names")
     return tuple(specs)
 
 
-def make_text_contract(config: Qwen38Config = QWEN3_8_27B) -> Qwen38TextContract:
+def make_text_contract(config: Qwen38Config = QWEN3_8_27B, *, quantized_gdn: bool = False,
+                       include_mtp: bool = False) -> Qwen38TextContract:
     """Construct a contract for production or an architecture-faithful fixture."""
-    specs = text_weight_specs(config)
+    specs = text_weight_specs(config, quantized_gdn=quantized_gdn, include_mtp=include_mtp)
     checkpoint_bytes = sum(spec.nbytes for spec in specs)
-    resident_bytes = sum(spec.nbytes for spec in specs if not spec.is_zero_offset)
-    # Only the 16 full-attention layers own KV. Cache values remain BF16.
+    resident_bytes = sum(spec.nbytes for spec in _resident_specs(specs))
     kv_per_token = (
-        config.num_full_attention_layers
+        (config.num_full_attention_layers + int(include_mtp))
         * 2
         * config.num_key_value_heads
         * config.head_dim
@@ -243,6 +275,7 @@ def make_text_contract(config: Qwen38Config = QWEN3_8_27B) -> Qwen38TextContract
         dims=dimensions(config),
         layer_types=config.layer_types,
         weight_specs=specs,
+        include_mtp=include_mtp,
         memory=MemoryBudget(
             checkpoint_weight_bytes=checkpoint_bytes,
             resident_weight_bytes=resident_bytes,

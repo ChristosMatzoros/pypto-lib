@@ -13,7 +13,7 @@ import decode_delta_rule
 import decode_kv_append
 import decode_layer
 import decode_short_conv
-from config import QWEN3_8_27B
+from config import MAX_VERIFY_TOKENS, QWEN3_8_27B
 from decode_projection import check_batch, padded_batch
 
 # model config
@@ -52,7 +52,8 @@ NORM_W_SCALE = decode_layer.NORM_W_SCALE
 
 
 def build_kernel(batch: int = 16, max_pages: int = 32, groups: int = GROUPS,
-                 groups_per_call: int | None = None, inline: bool = False, active_rows: int = 0):
+                 groups_per_call: int | None = None, inline: bool = False,
+                 active_rows: int = 0, verify_width: int = 1):
     """Run consecutive LLLA groups starting at the supplied group index."""
     if not 1 <= groups <= GROUPS:
         raise ValueError(f"groups must be in [1, {GROUPS}]")
@@ -63,9 +64,15 @@ def build_kernel(batch: int = 16, max_pages: int = 32, groups: int = GROUPS,
     check_batch(m)
     layers = groups * INTERVAL
     gdn_layers = groups * GDN_PER_GROUP
-    gdn_options = {"inline": True, "active_rows": active_rows}
+    if not 1 <= verify_width <= MAX_VERIFY_TOKENS:
+        raise ValueError(f"verify_width must be in [1, {MAX_VERIFY_TOKENS}]")
+    if verify_width > 1:
+        if active_rows not in (0, verify_width):
+            raise ValueError("verification requires one sequence of verify_width live rows")
+        active_rows = verify_width
+    gdn_options = {"inline": True, "active_rows": active_rows, "verify_width": verify_width}
     if active_rows:
-        gdn_options["head_tile"] = ACTIVE_HEAD_TILE
+        gdn_options["head_tile"] = 1 if verify_width > 1 else ACTIVE_HEAD_TILE
     linear_0 = decode_layer.build_gdn_kernel(m, **gdn_options)
     linear_1 = decode_layer.build_gdn_kernel(m, **gdn_options)
     linear_2 = decode_layer.build_gdn_kernel(m, **gdn_options)
@@ -249,7 +256,7 @@ def build_kernel(batch: int = 16, max_pages: int = 32, groups: int = GROUPS,
 
 
 def build_l3_kernel(batch: int, *, max_pages: int, kv_rows: int, state_count: int,
-                    groups: int = GROUPS, active_rows: int = 0):
+                    groups: int = GROUPS, active_rows: int = 0, verify_width: int = 1):
     """Build a HOST decoder entry over stacked weights and resident hybrid caches."""
     m = padded_batch(batch)
     check_batch(m)
@@ -258,7 +265,9 @@ def build_l3_kernel(batch: int, *, max_pages: int, kv_rows: int, state_count: in
     layers = groups * INTERVAL
     gdn_layers = groups * GDN_PER_GROUP
     states = state_count
-    kernel = build_kernel(m, max_pages, groups=groups, active_rows=active_rows)
+    if verify_width > 1 and states < gdn_layers * verify_width:
+        raise ValueError("verification needs one destination per prefix and GDN layer")
+    kernel = build_kernel(m, max_pages, groups=groups, active_rows=active_rows, verify_width=verify_width)
 
     @pl.jit.host
     def l3_decode_fwd(
@@ -330,29 +339,12 @@ def smoke_pools(batch: int, groups: int, max_pages: int) -> tuple[int, int]:
 
 
 def build_tensor_specs(batch: int, groups: int, max_pages: int = SMOKE_PAGES,
-                       context: int = SMOKE_CONTEXT, seed: int = 17):
-    """Random fixtures at the composed entry's shapes, for a smoke run.
+                       context: int = SMOKE_CONTEXT, seed: int = 17, verify_width: int = 1):
+    """Scattered state rows and strided pages, shared only within a verification sequence.
 
-    **`groups` has no default here on purpose.** It is the one shape argument
-    `build_l3_kernel` also defaults, and the two defaults cannot agree: serving builds all
-    `GROUPS` of them and a smoke run cannot afford the 27.8B model's stacked weight. A
-    caller that passed neither would hand specs for one stack to a kernel built for
-    another, and the shapes would not meet. `batch` and `max_pages` carry the usual risk
-    instead -- `build_l3_kernel` requires both, so a mismatch is a visible argument.
-
-    **Drawn, not loaded, and there is no golden against them.** The per-layer entries own
-    this model's numbers: `decode_layer` scores both mixer forms and the MLP against the
-    Torch chain at real and random weights. What no per-layer run can reach is the thing
-    serving actually compiles -- `build_l3_kernel` over stacked weights and one set of
-    resident pools -- so this entry builds and runs exactly that and checks it survives.
-    `deepseek_v4_flash_mtp/decode_fwd.py` draws its cache pools the same way for the same
-    reason.
-
-    The two mappings are still scattered rather than identity: `state_rows` is a
-    permutation and the block tables stride through the page pool, so a kernel that derived
-    either from the row index would read another request's state and crash or hang here
-    rather than in serving. `context` is not a multiple of `PAGE`, so the reader's tail mask
-    binds.
+    Context includes the pending token. Verification uses zero inputs for padding,
+    an initialized prefix and empty slots for every candidate. Each projection
+    keeps its ordinary padded extent.
     """
     import torch
     from golden import ScalarSpec, TensorSpec
@@ -364,7 +356,10 @@ def build_tensor_specs(batch: int, groups: int, max_pages: int = SMOKE_PAGES,
     check_batch(m)
     layers = groups * INTERVAL
     gdn_layers = groups * GDN_PER_GROUP
-    pages = (context + PAGE - 1) // PAGE
+    if not 1 <= verify_width <= MAX_VERIFY_TOKENS or context < 1:
+        raise ValueError("invalid verification width or context length")
+    window_end = context + verify_width - 1
+    pages = (window_end + PAGE - 1) // PAGE
     if pages > max_pages:
         raise ValueError(f"context={context} needs {pages} pages, over max_pages={max_pages}")
     kv_rows, states = smoke_pools(batch, groups, max_pages)
@@ -378,6 +373,8 @@ def build_tensor_specs(batch: int, groups: int, max_pages: int = SMOKE_PAGES,
                                      dtype=torch.int8)
 
     def scale(rows, offset):
+        if verify_width > 1:
+            return lambda: (torch.rand(rows, generator=gen(offset)) + 1) * 1e-4
         return lambda: torch.rand(rows, generator=gen(offset)) * 0.01 + 0.001
 
     def bf16_weight(shape, offset, std=0.02):
@@ -387,8 +384,15 @@ def build_tensor_specs(batch: int, groups: int, max_pages: int = SMOKE_PAGES,
         return lambda: (torch.randn(rows, generator=gen(offset)) * NORM_W_SCALE).to(torch.bfloat16)
 
     def rope(index):
-        return lambda: reference.rotary_cos_sin(
-            torch.full((m,), context - 1), QWEN3_8_27B)[index].float()
+        return lambda: reference.rotary_cos_sin(seq_lens_vec - 1, QWEN3_8_27B)[index].float()
+
+    def stream(offset, dtype):
+        def make():
+            x = torch.randn(m, C, generator=gen(offset)).to(dtype)
+            if verify_width > 1:
+                x[verify_width:].zero_()
+            return x
+        return make
 
     def rowmap():
         order = torch.randperm(states - STATE_FIRST_ROW, generator=gen(40))
@@ -403,7 +407,16 @@ def build_tensor_specs(batch: int, groups: int, max_pages: int = SMOKE_PAGES,
     # still reaches `row_max` and the PV matmul. Serving must hold the same, and this
     # fixture would otherwise run the composed entry at a cache state it must never see.
     seq_lens_vec = torch.full((m,), context, dtype=torch.int32)
-    owned = decode_attention.owned_mask(table_rows, seq_lens_vec, kv_rows)
+    if verify_width > 1:
+        tables = table_rows.view(groups, m, max_pages)
+        tables[:, 1:verify_width] = tables[:, :1].clone()
+        seq_lens_vec[:verify_width] += torch.arange(verify_width, dtype=torch.int32)
+        seq_lens_vec[verify_width:] = 1
+        cached_lengths = torch.zeros_like(seq_lens_vec)
+        cached_lengths[0] = context - 1
+    else:
+        cached_lengths = seq_lens_vec
+    owned = decode_attention.owned_mask(table_rows, cached_lengths, kv_rows)
 
     def pool(offset):
         def make():
@@ -413,9 +426,8 @@ def build_tensor_specs(batch: int, groups: int, max_pages: int = SMOKE_PAGES,
         return make
 
     return [
-        TensorSpec("residual", [m, C], torch.float32,
-                   init_value=lambda: torch.randn(m, C, generator=gen(0))),
-        TensorSpec("delta", [m, C], torch.bfloat16, init_value=bf16_weight((m, C), 1, std=1.0)),
+        TensorSpec("residual", [m, C], torch.float32, init_value=stream(0, torch.float32)),
+        TensorSpec("delta", [m, C], torch.bfloat16, init_value=stream(1, torch.bfloat16)),
         TensorSpec("norm_in_w", [layers * C], torch.bfloat16, init_value=norm_weight(layers * C, 2)),
         TensorSpec("norm_post_w", [layers * C], torch.bfloat16, init_value=norm_weight(layers * C, 3)),
         TensorSpec("w_gate", [layers * INTER, C], torch.int8,
@@ -481,6 +493,174 @@ def build_tensor_specs(batch: int, groups: int, max_pages: int = SMOKE_PAGES,
     ]
 
 
+def bind_checkpoint(specs, weights, groups, token_ids, context):
+    from dataclasses import replace
+
+    import torch
+
+    from weights import decode_layer_tensors
+
+    stacks = {}
+    for layer in range(groups * INTERVAL):
+        tensors = decode_layer_tensors(weights, f"model.language_model.layers.{layer}")
+        if layer % INTERVAL == INTERVAL - 1:
+            for suffix in ("", "_scale"):
+                tensors["decode_w_qkv" + suffix] = tensors.pop("w_qkv" + suffix)
+                tensors["w_o" + suffix] = tensors.pop("w_out" + suffix)
+        for name, value in tensors.items():
+            stacks.setdefault(name, []).append(value)
+
+    def bind(spec):
+        if spec.name in stacks:
+            value = torch.cat(stacks.pop(spec.name))
+            if tuple(value.shape) != tuple(spec.shape) or value.dtype != spec.dtype:
+                raise ValueError(f"{spec.name} has incompatible shape or dtype")
+            return replace(spec, init_value=value)
+        if spec.name == "delta":
+            value = torch.zeros(spec.shape, dtype=spec.dtype)
+            value[:len(token_ids)] = weights["model.language_model.embed_tokens.weight"][token_ids]
+            return replace(spec, init_value=value)
+        if spec.name == "residual" or (context == 1 and spec.name in ("final_state", "conv_state")):
+            return replace(spec, init_value=0)
+        return spec
+
+    bound = [bind(spec) for spec in specs]
+    if stacks:
+        raise ValueError(f"unbound checkpoint weights: {sorted(stacks)}")
+    return bound
+
+
+def commit_verified_prefix(state_rows, block_tables, seq_lens, k_pages, v_pages, *, width, accepted):
+    m = len(seq_lens)
+    if not 1 <= width <= min(m, MAX_VERIFY_TOKENS) or not 0 <= accepted < width:
+        raise ValueError("expected 0 <= accepted < width, including one pending token")
+    if block_tables.ndim != 2 or len(block_tables) % m or k_pages.shape != v_pages.shape:
+        raise ValueError("expected stacked page tables and matching K/V pools")
+
+    groups = len(block_tables) // m
+    rows = state_rows.view(groups * GDN_PER_GROUP, m)
+    live_rows = rows[:, :width]
+    if not groups or live_rows.min() < 0 or live_rows.unique().numel() != live_rows.numel():
+        raise ValueError("verification destinations must be distinct and nonnegative")
+
+    table = block_tables.view(groups, m, -1)[:, :width]
+    positions = seq_lens[:width].long() - 1
+    if positions[0] < 0 or not (positions.diff() == 1).all() or positions[-1] >= table.shape[-1] * PAGE:
+        raise ValueError("verification positions must be consecutive and in range")
+    page_count = int(positions[-1]) // PAGE + 1
+    pages = table[:, 0, :page_count]
+    if not (table[:, :, :page_count] == pages[:, None]).all():
+        raise ValueError("all live queries in a layer must share their page table")
+    if pages.min() < 0 or pages.max() >= len(k_pages) // PAGE or pages.unique().numel() != pages.numel():
+        raise ValueError("each layer needs its own valid physical pages")
+
+    rejected = positions[accepted + 1:]
+    if len(rejected):
+        physical_rows = pages[:, rejected // PAGE].long() * PAGE + rejected % PAGE
+        for pool in (k_pages, v_pages):
+            pool.index_fill_(0, physical_rows.flatten().to(pool.device), 0)
+    if accepted:
+        rows[:, [0, accepted]] = rows[:, [accepted, 0]]
+    return int(seq_lens[accepted])
+
+
+def check_prefix_commit():
+    import torch
+
+    import reference
+
+    width, groups = MAX_VERIFY_TOKENS, 2
+    specs = build_tensor_specs(1, groups, max_pages=2, context=PAGE - 1, verify_width=width)
+    names = {"seq_lens", "block_tables", "state_rows"}
+    data = {spec.name: spec.create_tensor() for spec in specs if spec.name in names}
+    lens, tables, rows = data["seq_lens"], data["block_tables"], data["state_rows"]
+    m = len(lens)
+    gen = torch.Generator().manual_seed(97)
+    kv_rows, _ = smoke_pools(1, groups, 2)
+    bank = torch.zeros(2, kv_rows, 8, dtype=torch.bfloat16)
+    stream = torch.randn(groups, 2, width, 8, generator=gen).bfloat16()
+    shared = tables.view(groups, m, -1)[:, :width]
+    for layer in range(groups):
+        start = int(shared[layer, 0, 0]) * PAGE
+        bank[:, start:start + PAGE - 2].fill_(3)
+    expected = bank.clone()
+    for layer in range(groups):
+        reference.append_kv_pages(*bank, shared[layer], lens[:width], *stream[layer], PAGE)
+    for keep in range(width):
+        for layer in range(groups):
+            reference.append_kv_pages(
+                *expected, shared[layer, :1], lens[keep:keep + 1],
+                *stream[layer, :, keep:keep + 1], PAGE,
+            )
+        active, actual = rows.clone(), bank.clone()
+        length = commit_verified_prefix(active, tables, lens, *actual, width=width, accepted=keep)
+        if length != PAGE - 1 + keep:
+            raise AssertionError("wrong committed length")
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(active[::m], rows[keep::m], rtol=0, atol=0)
+        torch.testing.assert_close(active.view(-1, m).sort().values, rows.view(-1, m).sort().values)
+    print(f"[GOLDEN] PASS all {width} commit boundaries, including cross-page rejection")
+
+
+def serial_golden(specs, groups, max_pages, width, config):
+    import os
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    import torch
+    from golden import TensorSpec, run
+
+    def golden(tensors):
+        m = len(tensors["seq_lens"])
+        rows = tensors["state_rows"].view(-1, m).long()
+        kv_rows = len(tensors["k_pages"])
+        states = len(tensors["final_state"])
+        control = build_l3_kernel(
+            m, max_pages=max_pages, kv_rows=kv_rows, state_count=states,
+            groups=groups, active_rows=1,
+        )
+        serial = dict(tensors)
+        for name in ("conv_state", "final_state", "k_pages", "v_pages"):
+            serial[name] = tensors[name].clone()
+        table = tensors["block_tables"].clone().view(groups, m, max_pages)
+        table[:, 1:, 0] = torch.arange(groups * m).reshape(groups, m)[:, 1:]
+        serial["block_tables"] = table.view(-1, max_pages)
+        runtime_dir = None
+        for i in range(width):
+            for name in ("residual", "delta", "rope_cos", "rope_sin", "seq_lens"):
+                x = torch.zeros_like(tensors[name])
+                x[0] = tensors[name][i]
+                if name == "seq_lens":
+                    x[1:] = 1
+                serial[name] = x
+            inputs = [
+                replace(spec, init_value=serial[spec.name]) if isinstance(spec, TensorSpec) and spec.is_input
+                else spec for spec in specs
+            ]
+            with patch.dict(os.environ, PYPTO_BENCH="0"):
+                result = run(
+                    fn=control,
+                    specs=inputs,
+                    golden_fn=None,
+                    runtime_dir=runtime_dir,
+                    config={**config, "enable_chip_swimlane": 0},
+                    return_tensors=True,
+                )
+            if not result.passed:
+                raise RuntimeError(f"serial verification control failed at {i}: {result.error}")
+            runtime_dir = str(result.work_dir)
+            serial.update(result.tensors)
+            for name in ("residual_out", "mlp_out"):
+                tensors[name][i].copy_(serial[name][0])
+            for name in ("conv_state", "final_state"):
+                tensors[name][rows[:, i]] = serial[name][rows[:, 0]]
+        for name in ("k_pages", "v_pages"):
+            tensors[name].copy_(serial[name])
+        print(f"[control] collected {width} serial prefixes across {groups * INTERVAL} layers", flush=True)
+
+    return golden
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -499,33 +679,59 @@ if __name__ == "__main__":
                         help="tokens in the cache, this one included")
     parser.add_argument("--active-rows", type=int, default=0,
                         help="live recurrence rows; zero processes all padded rows")
+    parser.add_argument("--verify-width", type=int, choices=range(1, MAX_VERIFY_TOKENS + 1), default=1,
+                        help="one pending token plus drafts, checked against serial decode for widths above one")
+    parser.add_argument("--checkpoint-dir", help="local W8A8 checkpoint with scaled GDN projections and MTP")
+    parser.add_argument("--input-ids", type=int, nargs="+", help="pending token then proposed tokens")
+    parser.add_argument("--golden-only", action="store_true", help="check physical prefix commits on the host")
+    parser.add_argument("--save-data", action="store_true")
+    parser.add_argument("--golden-data")
+    parser.add_argument("--runtime-dir")
     parser.add_argument("--compile-only", action="store_true", default=False)
     parser.add_argument("--enable-chip-swimlane", type=int, nargs="?", const=1, default=0,
                         choices=range(5))
     args = parser.parse_args()
 
+    if args.golden_only:
+        check_prefix_commit()
+        raise SystemExit(0)
+    width = args.verify_width
     kv_rows, state_count = smoke_pools(args.batch, args.groups, args.max_pages)
-    print(f"[case] decode_fwd batch={args.batch} groups={args.groups} "
-          f"layers={args.groups * INTERVAL} active_rows={args.active_rows}", flush=True)
+    config = decode_layer.run_config(args.backend_type, args.execution_mode, args.device, args.enable_chip_swimlane)
+    specs = build_tensor_specs(args.batch, args.groups, args.max_pages, args.context, verify_width=width)
+    if args.checkpoint_dir or args.input_ids:
+        if not args.checkpoint_dir or not args.input_ids or len(args.input_ids) != width:
+            parser.error("--checkpoint-dir requires exactly --verify-width input IDs")
+        if min(args.input_ids) < 0 or max(args.input_ids) >= QWEN3_8_27B.vocab_size:
+            parser.error("input ID outside vocabulary")
+        if args.golden_data:
+            parser.error("replay already supplies all checkpoint inputs")
+        if not args.compile_only:
+            from contract import make_text_contract
+            from weights import load_text_weights
+
+            contract = make_text_contract(quantized_gdn=True, include_mtp=True)
+            weights = load_text_weights(args.checkpoint_dir, contract=contract)
+            specs = bind_checkpoint(specs, weights, args.groups, args.input_ids, args.context)
+            del weights
+        if not args.active_rows:
+            args.active_rows = width
+    oracle = serial_golden(specs, args.groups, args.max_pages, width, config) if width > 1 else None
+    print(f"[case] decode_fwd batch={args.batch} groups={args.groups} width={width} "
+          f"layers={args.groups * INTERVAL} active_rows={width if width > 1 else args.active_rows}", flush=True)
     result = run(
         fn=build_l3_kernel(args.batch, max_pages=args.max_pages, kv_rows=kv_rows,
                            state_count=state_count, groups=args.groups,
-                           active_rows=args.active_rows),
-        specs=build_tensor_specs(batch=args.batch, groups=args.groups,
-                                 max_pages=args.max_pages, context=args.context),
-        # Smoke only, as three of the four composed decode entries in this tree are:
-        # `deepseek_v4_flash_mtp`, `_dspark` and `deepseek_v4_1_flash` all run
-        # `l3_decode_fwd` with no golden, and only `_lowlat` carries one. The per-layer
-        # entries own this model's numbers (see `build_tensor_specs`).
-        #
-        # **What that leaves unchecked is the group loop.** This run proves the program
-        # builds, launches and survives; it would not notice a layer offset that read the
-        # wrong group's weights, and no per-layer entry reaches the loop at all. A golden
-        # here would need the Torch chain over every stacked layer.
-        golden_fn=None,
+                           active_rows=args.active_rows, verify_width=width),
+        specs=specs,
+        golden_fn=oracle,
+        golden_data=args.golden_data,
+        save_data=args.save_data,
+        runtime_dir=args.runtime_dir,
         compile_only=args.compile_only,
-        config=dict(backend_type=args.backend_type, execution_mode=args.execution_mode,
-                    device_id=args.device, enable_chip_swimlane=args.enable_chip_swimlane),
+        rtol=0,
+        atol=0,
+        config=config,
     )
     if not result.passed:
         if result.error:

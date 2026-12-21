@@ -13,8 +13,14 @@ from pathlib import Path
 
 import pytest
 
-from models.qwen3_8_27b import config
+from models.qwen3_8_27b import config, contract
 from models.qwen3_8_27b.serving_contract import QWEN3_8_27B_SERVING_CONTRACT as CONTRACT
+
+_GDN_PROJECTIONS = {
+    f"model.language_model.layers.{layer}.linear_attn.{projection}.weight"
+    for layer in config.QWEN3_8_27B.layers_of_type(config.LINEAR_ATTENTION)
+    for projection in ("in_proj_a", "in_proj_b", "out_proj")
+}
 
 
 @pytest.mark.parametrize("num_tokens", [2048, 4096, 32768])
@@ -65,3 +71,49 @@ def test_host_entry_preserves_argument_order_and_mutable_cache_directions(module
             if arg.arg in ("conv_state", "final_state", "k_pages", "v_pages"):
                 assert isinstance(arg.annotation, ast.Subscript)
                 assert ast.unparse(arg.annotation.value) == "pl.InOut"
+
+
+def test_verification_window_fits_one_decode_tile():
+    assert config.MAX_VERIFY_TOKENS == 5
+    assert config.MAX_VERIFY_TOKENS <= CONTRACT.decode_batch_tile
+
+
+def test_default_text_contract_keeps_gdn_projections_in_bf16():
+    raw = {spec.name: spec for spec in contract.text_weight_specs()}
+    assert not any(spec.role in ("gdn_codes", "gdn_scale") for spec in raw.values())
+    for name in _GDN_PROJECTIONS:
+        assert raw[name].dtype == contract.BF16
+        assert name + "_scale" not in raw
+        assert name + "_offset" not in raw
+
+
+def test_quantized_gdn_has_per_row_scales_and_the_default_resident_layout():
+    quantized = contract.make_text_contract(quantized_gdn=True)
+    default = contract.QWEN3_8_27B_TEXT_CONTRACT
+    prepared = quantized.prepared_weight_specs
+    assert prepared == default.prepared_weight_specs
+    assert quantized.memory.resident_weight_bytes == default.memory.resident_weight_bytes
+
+    codes = {spec.name: spec for spec in quantized.weight_specs if spec.role == "gdn_codes"}
+    scales = {spec.name: spec for spec in quantized.weight_specs if spec.role == "gdn_scale"}
+    resident = {spec.name: spec for spec in prepared}
+    assert codes.keys() == _GDN_PROJECTIONS
+    assert scales.keys() == {name + "_scale" for name in _GDN_PROJECTIONS}
+    for name, weight in codes.items():
+        scale = scales[name + "_scale"]
+        assert weight.dtype == contract.INT8
+        assert scale.dtype == contract.FP32
+        assert scale.shape == (weight.shape[0], 1)
+        assert resident[name].dtype == contract.BF16
+        assert resident[name].shape == weight.shape
+
+
+def test_draft_module_owns_one_extra_attention_layer_of_kv():
+    base = contract.make_text_contract()
+    with_mtp = contract.make_text_contract(include_mtp=True)
+    assert with_mtp.include_mtp and not base.include_mtp
+    draft_kv = with_mtp.memory.kv_cache_bytes_per_token - base.memory.kv_cache_bytes_per_token
+    assert draft_kv == 4 * 1024
+    assert with_mtp.memory.gdn_state_bytes_per_sequence == base.memory.gdn_state_bytes_per_sequence
+    assert with_mtp.memory.conv_state_bytes_per_sequence == base.memory.conv_state_bytes_per_sequence
+    assert with_mtp.memory.resident_weight_bytes > base.memory.resident_weight_bytes

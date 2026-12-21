@@ -40,7 +40,7 @@ prefill extent, owner count, decode batch and resident cache extents:
 | Module | Entry factory | Computation |
 | --- | --- | --- |
 | [prefill_text_fwd.py](../../../models/qwen3_8_27b/prefill_text_fwd.py) | `build_l3_kernel(t, rows=..., max_pages=..., kv_layer_stride=..., state_count=...)` | Packed text prefill, updated caches and selected logits |
-| [decode_fwd.py](../../../models/qwen3_8_27b/decode_fwd.py) | `build_l3_kernel(batch, max_pages=..., kv_rows=..., state_count=..., active_rows=...)` | Decoder layers over stacked weights and layer-specific cache descriptors |
+| [decode_fwd.py](../../../models/qwen3_8_27b/decode_fwd.py) | `build_l3_kernel(batch, max_pages=..., kv_rows=..., state_count=..., active_rows=..., verify_width=...)` | Decoder layers over stacked weights and layer-specific cache descriptors |
 | [embedding.py](../../../models/qwen3_8_27b/embedding.py) | `build_l3_kernel(batch)` | Token embedding |
 | [rms_lm_head.py](../../../models/qwen3_8_27b/rms_lm_head.py) | `build_l3_kernel(batch)` | Final normalization and vocabulary logits |
 
@@ -439,8 +439,9 @@ compiles and runs the kernel. The CPU block reference defaults to random
 weights and accepts an extracted layer for real-weight validation.
 
 `decode_layer.py` scores both mixer forms and the MLP against the Torch chain at
-random and real weights. `decode_fwd.py` is a smoke entry over the composed host
-program serving compiles: it builds and runs it, without a golden.
+random and real weights. Ordinary `decode_fwd.py` remains a smoke entry.
+A verification window uses serial one-live-row decode as an exact control
+for every prefix, including the returned hybrid caches.
 
 ```bash
 python models/qwen3_8_27b/decode_layer.py -p a2a3 -d "$TASK_DEVICE" --kind attn
@@ -476,6 +477,27 @@ for larger active batches. Runtime argument shapes and cache ownership are
 unchanged. The standalone GDN block exposes `--active-rows` for reference
 validation.
 
-The composition reuses the decode layer operators without changing arithmetic or
-precision, so this model's numbers are validated per layer rather than over the
-stack.
+### Ordered verification
+
+For one request with `k` greedy proposals, set `verify_width = 1 + k` for
+`1 <= k <= 4`. The default width of one keeps ordinary decode. In verification
+mode, omit `active_rows` or set it to zero or `verify_width`.
+The first `verify_width` lanes advance consecutive positions
+on the same page table in each attention layer. Set each length to its position
+plus one and supply matching RoPE rows. Padding lanes need private scratch pages
+and zero inputs. Every live position in every GDN layer needs a distinct
+destination in both state pools. The first row contains the committed history.
+Verification advances both the recurrence and the convolution in token order.
+
+Pass exclusive, initially zero KV slots to the verifier. After scoring, call
+`decode_fwd.commit_verified_prefix` with the number of accepted proposals.
+It clears the rejected KV suffix and swaps the selected state indices into
+the first lane. The returned length is the next token position. Rebuild the
+RoPE and length inputs before the next call. The live state uses the decode
+layout `[head, value, key]`. Convert a prefill state at the boundary.
+
+[Greedy self-drafting](speculative-decoding.md) describes the optional W8A8
+draft layer, the shared vocabulary head, cache ownership and validation.
+The local checkpoint variant stores the GDN A, B and output projections as
+INT8 with one FP32 scale per output row. The loader converts these three
+projections to BF16 before export. The kernel layout stays the same.

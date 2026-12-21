@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 # ci: no-sim
-"""Qwen3.8-27B's Gated DeltaNet block at a decode batch: one token per sequence.
+"""Qwen3.8-27B's Gated DeltaNet block for independent tokens or ordered verification groups.
 
     x_q, x_scale  = quant_x(x)                      per-token int8 of the hidden states
     qkv           = in_proj_qkv(x_q, x_scale)       5120 -> 10240, A8W8
@@ -32,8 +32,9 @@ per sequence together.
 
 Input matrices use a batch padded to a positive multiple of 16. `active_rows` can
 restrict the recurrence to a live prefix; its inactive outputs are zero and its
-inactive state rows remain untouched. Convolution and matrix stages retain the padded
-extent, so callers must still provide distinct scratch rows for inactive tokens.
+inactive recurrent state rows remain untouched. Ordinary decode runs convolution on
+the padded extent. Verification runs both stateful operators only on complete live
+groups and saves a distinct state and convolution window after every token.
 
 What differs from the prefill block beyond the two recurrences: there is no convolution halo,
 because the window's history comes from `conv_state` rather than from zero rows above a
@@ -94,13 +95,17 @@ def run_config(backend_type: str = "a2a3", sim: bool = False, device: int = 0,
                 enable_chip_swimlane=swimlane)
 
 
-def build_kernel(batch: int, head_tile: int = HEAD_TILE, inline: bool = False, active_rows: int = 0):
+def build_kernel(batch: int, head_tile: int = HEAD_TILE, inline: bool = False,
+                 active_rows: int = 0, verify_width: int = 1):
     """The block at one decode batch, composing nine operators as inlined callees."""
     m = padded_batch(batch)
     check_batch(m)
     rows = active_rows or m
     if not 1 <= rows <= m:
         raise ValueError("active_rows must be zero or within the padded batch")
+    if verify_width < 1 or rows % verify_width:
+        raise ValueError("the live rows must contain complete verification groups")
+    conv_rows = rows if verify_width > 1 else m
     # Both branches are parsed; even the inactive padding loop needs a positive extent.
     pad_rows = max(1, m - rows)
     check_tile("AB_M_TILE", AB_M_TILE, m)
@@ -110,9 +115,10 @@ def build_kernel(batch: int, head_tile: int = HEAD_TILE, inline: bool = False, a
     op_qkv = decode_projection.build_kernel("in_proj_qkv", m, inline=True)
     op_z = decode_projection.build_kernel("in_proj_z", m, inline=True)
     op_ab = in_proj_ab.build_kernel(m_tile=AB_M_TILE, k_tile=AB_K_TILE, inline=True)
-    conv, _ = decode_short_conv.build_kernel(c_tile=CONV_C_TILE, tok_tile=CONV_TOK_TILE)
+    conv_tile = 1 if verify_width > 1 else CONV_TOK_TILE
+    conv, _ = decode_short_conv.build_kernel(c_tile=CONV_C_TILE, tok_tile=conv_tile, width=verify_width)
     gate = decode_gate.build_kernel(tok_tile=GATE_TOK_TILE, inline=True)
-    delta, _ = decode_delta_rule.build_kernel(head_tile=head_tile)
+    delta, _ = decode_delta_rule.build_kernel(head_tile=head_tile, width=verify_width)
     op_out = decode_projection.build_kernel("out_proj", m, inline=True)
     norm = (gated_rmsnorm.build_fanned_bf16_kernel(m, inline=True) if GATED_NORM_FANNED
             else gated_rmsnorm.gdn_gated_rmsnorm_bf16)
@@ -135,7 +141,7 @@ def build_kernel(batch: int, head_tile: int = HEAD_TILE, inline: bool = False, a
         state: pl.InOut[pl.Tensor[[decode_delta_rule.DSTATE_DYN, H, D, D], pl.FP32]],
         out: pl.Out[pl.Tensor[[m, C], pl.BF16]],
     ):
-        """`state_rows` names each sequence's row in BOTH pools; they must be distinct."""
+        """Both caches share a distinct destination per token, in sequence order."""
         x_q = pl.create_tensor([m, C], dtype=pl.INT8)
         x_scale = pl.create_tensor([1, m], dtype=pl.FP32)
         quant(x, x_q, x_scale)
@@ -150,10 +156,12 @@ def build_kernel(batch: int, head_tile: int = HEAD_TILE, inline: bool = False, a
         b_proj = pl.create_tensor([m, H], dtype=pl.BF16)
         op_ab(x, w_ab, a_proj, b_proj)
 
-        q_conv = pl.create_tensor([m, HG, D], dtype=pl.BF16)
-        k_conv = pl.create_tensor([m, HG, D], dtype=pl.BF16)
-        v_conv = pl.create_tensor([m, H, D], dtype=pl.BF16)
-        conv(qkv, conv_w, state_rows, conv_state, q_conv, k_conv, v_conv)
+        q_conv = pl.create_tensor([conv_rows, HG, D], dtype=pl.BF16)
+        k_conv = pl.create_tensor([conv_rows, HG, D], dtype=pl.BF16)
+        v_conv = pl.create_tensor([conv_rows, H, D], dtype=pl.BF16)
+        conv_input = qkv[0:conv_rows, 0:CQKV]
+        conv_dest = state_rows[0:conv_rows]
+        conv(conv_input, conv_w, conv_dest, conv_state, q_conv, k_conv, v_conv)
 
         beta = pl.create_tensor([m, H], dtype=pl.FP32)
         g = pl.create_tensor([m, H], dtype=pl.FP32)

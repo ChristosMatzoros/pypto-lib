@@ -27,6 +27,7 @@ PREFILL_TILE_TOKENS = 2048      # packed token extent one fused prefill launch t
 PREFILL_REQUEST_ALIGN = 256     # token alignment of each request within that extent
 MAX_PREFILL_TOKENS = 32768      # longest single prefill request
 DECODE_BATCH_TILE = 16          # decode batch granularity the projections pad up to
+MAX_VERIFY_TOKENS = 5
 MAX_DECODE_BATCH = 128          # most decode rows per rank
 
 

@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Gated DeltaNet decode: the single-token recurrence, per value head, with the
+"""Gated DeltaNet decode: the ordered recurrence, per value head, with the
 state `S` in FP32 and the value axis leading,
 
     S      <- S * exp(g)                    # g is per head: a scalar
@@ -26,9 +26,10 @@ fixes. `D` is 128 on both axes, so **no shape check can ever catch a transposed 
 `reference.recurrent_delta_rule` and `chunk_h`'s `final_state` are both `[K, V]`, so the
 transpose belongs at that boundary.
 
-One token per state row is assumed, which is what a non-speculative decode step
-produces. Two tokens sharing a row would be a sequential dependency, and the tasks here
-are independent.
+Each group of `width` consecutive tokens is one sequence. The first destination
+is also the input state. Other destinations receive successive prefix states.
+All destinations must be distinct, including across groups. Width one keeps
+the ordinary independent-row decode contract.
 
 `out` is computed as a vector reduction rather than a matmul; the column it produces is
 turned back into a row by broadcasting across `COL_REP` columns, transposing, and taking
@@ -44,11 +45,11 @@ task would make a `[1, 1]` FP32 result -- four bytes, which is not a legal tile 
 """
 import pypto.language as pl
 
-from config import QWEN3_8_27B
+from config import MAX_VERIFY_TOKENS, QWEN3_8_27B
 from utils import _check, _report
 
 # Dynamic shape variables.
-T_DYN = pl.dynamic("T_DYN")                     # decode tokens, one per sequence
+T_DYN = pl.dynamic("T_DYN")
 DSTATE_DYN = pl.dynamic("DSTATE_DYN")           # rows of the state pool
 
 # model config
@@ -78,9 +79,11 @@ COL_REP_INV = 1.0 / COL_REP
 EARLY_RESOLVE = True
 
 
-def build_kernel(head_tile: int = HEAD_TILE):
+def build_kernel(head_tile: int = HEAD_TILE, width: int = 1):
     """The decode recurrence at a given `HEAD_TILE`; returns `(inline, jit)` forms."""
-    if H % head_tile:
+    if type(width) is not int or not 1 <= width <= MAX_VERIFY_TOKENS:
+        raise ValueError(f"width must be in [1, {MAX_VERIFY_TOKENS}]")
+    if head_tile < 1 or H % head_tile:
         raise ValueError(f"HEAD_TILE={head_tile} must divide H={H}")
     inner = head_tile * LANES
     head_tasks = H // head_tile
@@ -95,7 +98,7 @@ def build_kernel(head_tile: int = HEAD_TILE):
         state: pl.InOut[pl.Tensor[[DSTATE_DYN, H, D, D], pl.FP32]],
         o: pl.Out[pl.Tensor[[T_DYN, H, D], pl.FP16]],
     ):
-        """`state_rows` must name a distinct pool row per token; the tasks are independent."""
+        """Each complete group reads its first row and writes every named prefix row."""
         q.bind_dynamic(0, T_DYN)
         k.bind_dynamic(0, T_DYN)
         v.bind_dynamic(0, T_DYN)
@@ -144,10 +147,8 @@ def build_kernel(head_tile: int = HEAD_TILE):
         state_2d = pl.reshape(
             state, [pl.tensor.dim(state, 0) * H * D, D])
         out_rows = pl.reshape(o, [t_dim, H * D])
-        # `tokens * (H // head_tile)` tasks -- 96 at a padded batch of 16, 768 at the
-        # batch `decode_projection.max_batch` allows. Vector-only again, so the same
-        # pair: the allocation's AIVs at the launch, its own width as the stride.
-        rule_tasks = t_dim * head_tasks
+        v_rows = pl.reshape(v, [t_dim * H, D])
+        rule_tasks = (t_dim // width) * head_tasks
         # Bound, not inline: a launch width holding a call fails codegen.
         rule_blocks = pl.min(rule_tasks, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
         with pl.spmd(rule_blocks,
@@ -155,9 +156,9 @@ def build_kernel(head_tile: int = HEAD_TILE):
                      deps=[norm_tid], allow_early_resolve=EARLY_RESOLVE):
             workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
             for task in pl.range(pl.tile.get_block_idx(), rule_tasks, workers):
-                t = task // head_tasks
+                base = (task // head_tasks) * width
                 h0 = (task % head_tasks) * head_tile
-                row = pl.cast(pl.read(state_rows, [t]), pl.INDEX)
+                seed = pl.cast(pl.read(state_rows, [base]), pl.INDEX)
                 # Loop-invariant constant tiles, materialised once per task rather than
                 # once per head-state.
                 spread = pl.full([COL_REP, V_TILE], dtype=pl.FP32, value=COL_REP_INV)
@@ -166,45 +167,32 @@ def build_kernel(head_tile: int = HEAD_TILE):
                 for i in pl.unroll(inner):
                     h = h0 + i // LANES
                     v0 = (i % LANES) * V_TILE
-                    qk_row = t * HG + h // GRP
-                    q_row = qn_gm[qk_row : qk_row + 1, 0:D]
-                    k_row = kn_gm[qk_row : qk_row + 1, 0:D]
-                    decay_s = pl.read(decay_gm, [t, h])
-                    beta_s = pl.read(beta, [t, h])
-
-                    # This inner step owns value rows [v0, v0 + V_TILE) of one head's state.
-                    srow = (row * H + h) * D + v0
-                    state_tile = pl.slice(state_2d, [V_TILE, D], [srow, 0])
-                    # GDN's gate is one scalar per head, where KDA's is a row over the key
-                    # channels; the decay is a scalar multiply, not a column broadcast.
-                    decayed = pl.mul(state_tile, decay_s)
-                    # kv_mem is built as a column by a reduction, which is the shape the
-                    # delta and the rank-1 update both want.
-                    kv_col = pl.row_sum(pl.col_expand_mul(decayed, k_row))      # [V_TILE, 1]
-                    v_row = pl.cast(pl.reshape(
-                        pl.slice(v, [1, 1, V_TILE], [t, h, v0], drop_dims=[0]),
-                        [1, V_TILE]), target_type=pl.FP32)
-                    # value arrives as a row and is needed as a column. Transposing a row
-                    # into a column is not expressible -- the result is row-major with a
-                    # four-byte row -- but a column is legal when a reduction produces it,
-                    # so the row is broadcast down COL_REP rows, transposed the legal way
-                    # round and summed. The 1/COL_REP rides on `spread`, where it is exact.
-                    v_col = pl.row_sum(pl.transpose(pl.col_expand_mul(spread, v_row), 0, 1))
-                    delta_col = pl.mul(pl.sub(v_col, kv_col), beta_s)           # [V_TILE, 1]
-                    # The rank-1 update delta (x) k, from the two broadcasts: a width-one
-                    # cube contraction is not addressable.
-                    updated = pl.add(decayed, pl.col_expand_mul(
-                        pl.row_expand_mul(ones, delta_col), k_row))
-                    state_2d[srow : srow + V_TILE, 0:D] = updated
-
-                    # The output is the same reduction as kv_mem against q, and the column
-                    # it gives is turned back into a row by the reverse of the v_col turn:
-                    # COL_REP copies transpose into rows, and row 0 is the answer.
-                    out_col = pl.row_sum(pl.col_expand_mul(updated, q_row))
-                    rowed = pl.transpose(pl.row_expand_mul(wide, out_col), 0, 1)
-                    ocol = h * D + v0
-                    out_rows[t : t + 1, ocol : ocol + V_TILE] = pl.cast(
-                        pl.slice(rowed, [1, V_TILE], [0, 0]), target_type=pl.FP16, mode="rint")
+                    src = (seed * H + h) * D + v0
+                    initial = state_2d[src : src + V_TILE, 0:D]
+                    for step, (current,) in pl.range(width, init_values=(initial,)):
+                        t = base + step
+                        qk_row = t * HG + h // GRP
+                        q_row = qn_gm[qk_row : qk_row + 1, 0:D]
+                        k_row = kn_gm[qk_row : qk_row + 1, 0:D]
+                        decay_s = pl.read(decay_gm, [t, h])
+                        beta_s = pl.read(beta, [t, h])
+                        decayed = pl.mul(current, decay_s)
+                        kv_col = pl.row_sum(pl.col_expand_mul(decayed, k_row))
+                        v_index = t * H + h
+                        v_tile = v_rows[v_index : v_index + 1, v0 : v0 + V_TILE]
+                        v_row = pl.cast(v_tile, target_type=pl.FP32)
+                        v_col = pl.row_sum(pl.transpose(pl.col_expand_mul(spread, v_row), 0, 1))
+                        delta_col = pl.mul(pl.sub(v_col, kv_col), beta_s)
+                        update = pl.col_expand_mul(pl.row_expand_mul(ones, delta_col), k_row)
+                        updated = pl.add(decayed, update)
+                        row = pl.cast(pl.read(state_rows, [t]), pl.INDEX)
+                        dst = (row * H + h) * D + v0
+                        state_2d[dst : dst + V_TILE, 0:D] = updated
+                        out_col = pl.row_sum(pl.col_expand_mul(updated, q_row))
+                        rowed = pl.transpose(pl.row_expand_mul(wide, out_col), 0, 1)
+                        ocol = h * D + v0
+                        out_rows[t : t + 1, ocol : ocol + V_TILE] = pl.cast(rowed[0:1, 0:V_TILE], pl.FP16, mode="rint")
+                        final = pl.yield_(updated)
         return state, o
 
     return pl.jit.inline(_gdn_decode_delta_rule), pl.jit(_gdn_decode_delta_rule)
@@ -223,7 +211,7 @@ def golden_state_to_kv(state):
     return state.transpose(-1, -2).contiguous()
 
 
-def golden_step(q, k, v, beta, g, state, rows):
+def golden_step(q, k, v, beta, g, state, rows, width=1):
     """One decode launch, in float64, against a `[rows, H, V, K]` pool.
 
     `q` and `k` are raw: the L2 norm and the `D ** -0.5` scale are the kernel's, so
@@ -235,10 +223,16 @@ def golden_step(q, k, v, beta, g, state, rows):
     import reference
 
     tokens = q.shape[0]
+    if tokens < 1 or not 1 <= width <= MAX_VERIFY_TOKENS or tokens % width:
+        raise ValueError("the input must contain complete verification groups")
+    if rows.numel() != tokens or rows.unique().numel() != tokens or rows.min() < 0 or rows.max() >= len(state):
+        raise ValueError("each token needs a distinct destination in the pool")
     s = state.double().clone()
     out = torch.zeros(tokens, H, D, dtype=torch.float64)
     for t in range(tokens):
         r = int(rows[t])
+        if t % width:
+            s[r].copy_(s[int(rows[t - 1])])
         qn = reference.l2norm(q[t], eps=L2_EPS) * Q_SCALE        # [HG, D], float64
         kn = reference.l2norm(k[t], eps=L2_EPS)
         for h in range(H):
@@ -252,9 +246,9 @@ def golden_step(q, k, v, beta, g, state, rows):
     return out, s
 
 
-def golden_gdn_decode_delta_rule(tensors):
+def golden_gdn_decode_delta_rule(tensors, width=1):
     out, s = golden_step(tensors["q"], tensors["k"], tensors["v"], tensors["beta"],
-                         tensors["g"], tensors["state"], tensors["state_rows"])
+                         tensors["g"], tensors["state"], tensors["state_rows"], width)
     tensors["o"].copy_(out.to(tensors["o"].dtype))
     tensors["state"].copy_(s.to(tensors["state"].dtype))
 
@@ -568,6 +562,28 @@ def _check_kernel_golden() -> bool:
                                                g.double(), initial_state=pool[row])
     blind = _check_rel(out, o_flat) <= 1e-3
 
+    peak_o = peak_state = 0.0
+    for width in range(2, MAX_VERIFY_TOKENS + 1):
+        n = 2 * width
+        bank = torch.randn(n + 1, H, D, D, generator=gen) * 0.1
+        dest = torch.randperm(n + 1, generator=gen)
+        values, prefixes = golden_step(q[:n], k[:n], v[:n], beta[:n], g[:n], bank, dest[:n], width)
+        torch.testing.assert_close(prefixes[dest[-1]], bank[dest[-1]].double(), rtol=0, atol=0)
+        for start in (0, width):
+            for end in range(start + 1, start + width + 1):
+                span = slice(start, end)
+                expected = reference.delta_rule(
+                    qn[span], kn[span], v[span].double(), beta[span].double(), g[span].double(),
+                    end - start, initial_state=golden_state_to_kv(bank[dest[start]]).double(),
+                )
+                actual = golden_state_to_kv(prefixes[dest[end - 1]])
+                err_o = _check_rel(values[span], expected["o"])
+                err_s = _check_rel(actual, expected["final_state"])
+                _check(err_o <= EXACT_TOL and err_s <= EXACT_TOL, "ordered GDN prefix differs from prefill")
+                peak_o, peak_state = max(peak_o, err_o), max(peak_state, err_s)
+    print(f"  [ordered prefixes] widths 2..{MAX_VERIFY_TOKENS}, two sequences, "
+          f"max rel o {peak_o:.3e}, state {peak_state:.3e}")
+
     ok = o_rel <= EXACT_TOL and s_rel <= EXACT_TOL and untouched and not blind
     print(f"  [kernel golden] T={tokens} H={H} HG={HG} D={D}: o {o_rel:.3e}, "
           f"final_state {s_rel:.3e} (tol {EXACT_TOL:.0e}), other pool rows "
@@ -603,6 +619,8 @@ if __name__ == "__main__":
     parser.add_argument("-d", "--device", type=int, default=0)
     parser.add_argument("--tokens", type=int, default=None,
                         help="one shape instead of DEFAULT_CASES")
+    parser.add_argument("--width", type=int, choices=range(1, MAX_VERIFY_TOKENS + 1), default=1,
+                        help="consecutive tokens per sequence, including the pending token")
     parser.add_argument("--pool-rows", type=int, default=POOL_ROWS)
     parser.add_argument("--save-data", action="store_true", default=False)
     parser.add_argument("--golden-data", type=str, default=None)
@@ -613,10 +631,17 @@ if __name__ == "__main__":
     parser.add_argument("--golden-only", action="store_true",
                         help="stop after the host golden checks; they need no device")
     args = parser.parse_args()
-    cases = [args.tokens] if args.tokens else list(DEFAULT_CASES)
+    if args.tokens is not None:
+        cases = [args.tokens]
+    elif args.width > 1:
+        cases = [args.width]
+    else:
+        cases = list(DEFAULT_CASES)
+    if any(t < 1 or t % args.width for t in cases):
+        parser.error("--tokens must be a positive multiple of --width")
     if max(cases) > args.pool_rows:
         parser.error(f"--tokens {max(cases)} must not exceed --pool-rows {args.pool_rows}; "
-                     "one token per state row")
+                     "one destination per token")
     torch.set_num_threads(min(torch.get_num_threads(), 32))
     torch.backends.mkldnn.enabled = False
 
@@ -627,12 +652,13 @@ if __name__ == "__main__":
         run_delta_rule_goldens(args.steps)
         raise SystemExit(0)
 
+    _, fn = build_kernel(head_tile=1 if args.width > 1 else HEAD_TILE, width=args.width)
     for tokens in cases:
         print(f"[case] decode_delta_rule tokens={tokens}", flush=True)
         result = run(
-            fn=gdn_decode_delta_rule_test,
+            fn=fn,
             specs=build_tensor_specs(tokens=tokens, pool_rows=args.pool_rows),
-            golden_fn=golden_gdn_decode_delta_rule,
+            golden_fn=lambda tensors: golden_gdn_decode_delta_rule(tensors, args.width),
             golden_data=args.golden_data,
             runtime_dir=args.runtime_dir,
             save_data=args.save_data,
